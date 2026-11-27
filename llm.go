@@ -156,8 +156,6 @@ func (b *llmbalancer) interceptor() *proxy.Interceptor {
 			// only allow call chaining with POST methods
 			if c.Request().Method == "POST" {
 				// this can proceed if the service is either NONE or WAIT/LLM and the API apiKey matches (allow consequent requests from the same user to go uninterrupted)
-				prevKey := b.apiKey
-				prevModel := b.model
 				body, err := io.ReadAll(c.Request().Body)
 				c.Request().Body = io.NopCloser(bytes.NewBuffer(body))
 				model := ""
@@ -182,18 +180,35 @@ func (b *llmbalancer) interceptor() *proxy.Interceptor {
 						}
 					}
 				}
+				var queuedLogged bool
 				sq.AwaitWithPredicateAndDescription(servicequeue.LLM, true, func() bool {
-					if apiKey != prevKey {
-						log.Printf("API key mismatch: '%s' != '%s'", apiKey, prevKey)
+					// Chain with the holder the slot has right now, not with the
+					// one that held it when this request arrived. By the time the
+					// slot frees, that earlier holder is gone and somebody else
+					// may already own the slot: compared against it, a request
+					// identical to the one that just got in could never match,
+					// and it would sit out the whole VIP grace period before the
+					// queue released the slot again.
+					canReent := apiKey == b.apiKey && (b.model == "" || b.model == model)
+					// Log once when the request must wait, instead of on every
+					// re-check of the queue, which spams the log behind a normal
+					// wait for another user's task to end.
+					if !canReent && !queuedLogged {
+						queuedLogged = true
+						log.Printf("queued behind holder: my key=%q held key=%q; my model=%q held model=%q",
+							apiKey, b.apiKey, model, b.model)
 					}
-					if b.model != "" && prevModel != model {
-						log.Printf("Model mismatch: '%s' != '%s'", model, prevModel)
-					}
-					return apiKey == prevKey && (b.model == "" || prevModel == model)
+					return canReent
 				}, model)
 				// don't need to make it a CV as we rely on service queue mutex
 				b.apiKey = apiKey
-				b.model = model
+				// A request that names no model cannot change which model is
+				// held, so it must not clear the held model: with b.model empty
+				// the predicate above matches every model, and an unrelated
+				// request would re-enter a generation already in flight.
+				if model != "" {
+					b.model = model
+				}
 			} else {
 				sq.Await(servicequeue.LLM, false)
 			}

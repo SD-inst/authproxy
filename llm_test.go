@@ -386,6 +386,116 @@ func TestLLMHoldDeadlineFreesTheQueueForNonVIP(t *testing.T) {
 	}
 }
 
+// Two identical requests from one VIP key must share the slot even when a
+// different key was the LLM holder at the moment they arrived. The re-entry
+// predicate has to compare against the holder the slot has when it decides, not
+// against the holder that was in place when the request entered the queue: while
+// this request waited, the slot can change hands, and a holder captured at entry
+// is then somebody who is already gone — so the request sits out the whole VIP
+// grace period although the request that just took the slot is its twin.
+func TestLLMIdenticalRequestsChainBehindAnotherKey(t *testing.T) {
+	const (
+		stream = 400 * time.Millisecond // how long the model keeps generating
+		grace  = 3 * time.Second        // long enough that a chained request must not wait it out
+	)
+	oldKeys, oldGrace := vipKeys, vipGracePeriod
+	defer func() { vipKeys, vipGracePeriod = oldKeys, oldGrace }()
+	vipKeys = map[[32]byte]bool{sha256.Sum256([]byte("sk-vip")): true}
+	vipGracePeriod = grace
+
+	starts := make(chan time.Time, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/unload" {
+			return // a handover drops the model, as any handover does
+		}
+		starts <- time.Now()
+		time.Sleep(stream)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"model":"mine"}`)
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatalf("parse target: %s", err)
+	}
+	sq := newTestQueue()
+	llm := &llmbalancer{sq: sq, target: target, client: *upstream.Client()}
+
+	e := echo.New()
+	e.Use(proxy.NewProxyWrapper(target, llm.interceptor()))
+	e.POST("/v1/chat/completions", func(c echo.Context) error {
+		return c.String(http.StatusNotImplemented, "the proxy middleware must not chain to the handler")
+	})
+	front := httptest.NewServer(e)
+	defer front.Close()
+
+	post := func() {
+		req, err := http.NewRequest(http.MethodPost, front.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"mine","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Errorf("building request: %s", err)
+			return
+		}
+		req.Header.Set("Authorization", "Bearer sk-vip")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("proxied request: %s", err)
+			return
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+
+	// Another key holds the LLM slot, so both requests below have to queue.
+	sq.Lock()
+	sq.SetService(servicequeue.LLM)
+	foreign := sq.Hold()
+	llm.apiKey = "Bearer sk-other"
+	llm.model = "theirs"
+	sq.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); post() }()
+	time.Sleep(100 * time.Millisecond) // the first request is now waiting for the slot
+	wg.Add(1)
+	go func() { defer wg.Done(); post() }()
+	time.Sleep(100 * time.Millisecond) // and so is the second
+
+	// The other key lets go. A non-VIP release frees the slot at once, so the
+	// first of the two requests starts immediately.
+	sq.Lock()
+	sq.Release(foreign, time.Minute, 0)
+	sq.Unlock()
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2*stream + 2*grace):
+		t.Fatal("both requests never completed")
+	}
+
+	var first, second time.Time
+	for i := 0; i < 2; i++ {
+		select {
+		case ts := <-starts:
+			if i == 0 {
+				first = ts
+			} else {
+				second = ts
+			}
+		case <-time.After(2*stream + 2*grace):
+			t.Fatal("the second request never reached the upstream")
+		}
+	}
+	// The twin must reach the model while the first of the pair still holds the
+	// slot, not after the grace period handed it back to the queue.
+	if gap := second.Sub(first); gap > grace/2 {
+		t.Errorf("the second identical request started %v after the first: it waited out the %v VIP grace instead of chaining into the slot its twin already holds", gap, grace)
+	}
+}
+
 type colorStub struct{}
 
 func (c *colorStub) SetTaskColor(string) {}
