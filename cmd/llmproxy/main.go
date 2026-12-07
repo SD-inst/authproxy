@@ -94,7 +94,7 @@ func parseVipKeys(s string) map[[32]byte]bool {
 // skipped with a log; a repeated client name keeps its last pair.
 func parseModelRewrites(s string) map[string]string {
 	m := make(map[string]string)
-	for _, part := range strings.Split(s, ",") {
+	for part := range strings.SplitSeq(s, ",") {
 		p := strings.TrimSpace(part)
 		if p == "" {
 			continue
