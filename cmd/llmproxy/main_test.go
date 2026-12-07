@@ -1072,3 +1072,55 @@ func TestVIPKeyMatchesBearerScheme(t *testing.T) {
 		t.Error("a digest configured over the header as sent must still match")
 	}
 }
+
+// The proxy must not clobber an X-Forwarded-For the chain in front of it
+// already set: the address a fronting proxy put there is the client the
+// upstream needs to see. With no header in front of us, the upstream sees the
+// immediate peer — as a bare address, without the source port.
+func TestForwardedForSurvives(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		received = append(received, r.Header.Get("X-Forwarded-For"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	proxy := newTestProxy(upURL)
+	defer proxy.Close()
+
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "set by a fronting proxy", in: "203.0.113.7", want: "203.0.113.7, 127.0.0.1"},
+		{name: "not set", in: "", want: "127.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest("POST", proxy.URL+"/v1/completions", strings.NewReader(`{"prompt":"x"}`))
+			req.Header.Set("Authorization", "keyA")
+			if tc.in != "" {
+				req.Header.Set("X-Forwarded-For", tc.in)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+
+			mu.Lock()
+			got := received[len(received)-1]
+			mu.Unlock()
+			if got != tc.want {
+				t.Errorf("upstream saw X-Forwarded-For %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

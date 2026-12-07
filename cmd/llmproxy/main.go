@@ -591,8 +591,11 @@ func newReverseProxy(lp *llmProxy, upstream *url.URL) *httputil.ReverseProxy {
 		Director: func(req *http.Request) {
 			req.URL.Scheme = upstream.Scheme
 			req.URL.Host = upstream.Host
-			delete(req.Header, "X-Forwarded-For")
-			req.Header.Set("X-Forwarded-For", req.RemoteAddr)
+			// X-Forwarded-For is deliberately left alone: ReverseProxy keeps
+			// whatever the chain in front of us already set and appends the
+			// immediate peer, so the client address a fronting proxy put there
+			// survives. Overwriting it with RemoteAddr replaced that client with
+			// the fronting proxy itself, and did so with the raw host:port.
 		},
 		// Mirrors llm.go's After interceptor: arm the hard-cap cleanup and wrap
 		// the response body so the slot is released when the body closes (grace)
